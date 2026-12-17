@@ -1,59 +1,135 @@
+
 import requests
-import json
 import database
 
-# Chicago Food Inspection API - fetches 10,000 most recent records
-api_url = "https://data.cityofchicago.org/resource/4ijn-s7e5.json?$limit=10000"
+API_URL = "https://data.cityofchicago.org/resource/4ijn-s7e5.json"
 
-# Fetches raw inspection data from the City of Chicago API
+
 def fetch_url():
-    response = requests.get(api_url)
-    data = response.json()
-    return data
+    response = requests.get(
+        API_URL,
+        params={
+            "$limit": 10000,
+            "$order": "inspection_date DESC, inspection_id DESC"
+        },
+        timeout=(5, 30)
+    )
 
-# Inserts fetched records into the establishment, inspection, and violation tables
-def load_data():
+    response.raise_for_status()
+    records = response.json()
+
+    if not isinstance(records, list) or not records:
+        raise ValueError("Invalid or empty API response")
+
+    return records
+
+
+def load_data(records=None):
+    if records is None:
+        records = fetch_url()
+
     conn = database.get_connection()
-    records = fetch_url()
+    processed = 0
+    skipped = 0
+    seen_inspections = set()
+    seen_licenses = set()
 
-    for record in records:
-        license_number = record.get("license_","")
-        name = record.get("dba_name","")
-        address = record.get("address","")
-        zip_code = record.get("zip","")
+    try:
+        for record in records:
+            raw_id = str(record.get("inspection_id") or "")
+            license_number = str(record.get("license_") or "").strip()
+            name = str(record.get("dba_name") or "").strip()
+            address = str(record.get("address") or "")
+            zip_code = str(record.get("zip") or "")
+            date = record.get("inspection_date") or ""
+            result = record.get("results") or ""
+            inspection_type = record.get("inspection_type") or ""
 
-        # Skip duplicate establishments using license_number as unique key
-        conn.execute("""
-            INSERT OR IGNORE INTO establishment (license_number, name, address, zip_code)
-            VALUES (?, ?, ?, ?)
-        """, (license_number, name, address, zip_code))
+            if (
+                not raw_id.isdigit()
+                or not license_number.isdigit()
+                or int(license_number) <= 0
+                or not name
+                or not date
+                or not result
+            ):
+                skipped += 1
+                continue
 
-        cursor = conn.execute("""
-            INSERT INTO inspection (license_number, date, result, inspection_type)
-            VALUES (?, ?, ?, ?)
-        """, (
-            license_number,
-            record.get("inspection_date", ""),
-            record.get("results", ""),
-            record.get("inspection_type", "")
-        ))
+            inspection_id = int(raw_id)
 
-        inspection_id = cursor.lastrowid
+            if inspection_id in seen_inspections:
+                skipped += 1
+                continue
 
-        # Violations are stored as a pipe-separated string in the API response
-        violations_text = record.get("violations", "")
-        if violations_text:
+            seen_inspections.add(inspection_id)
+
+            if license_number not in seen_licenses:
+                conn.execute("""
+                    INSERT INTO establishment
+                        (license_number, name, address, zip_code)
+                    VALUES (?, ?, ?, ?)
+                    ON CONFLICT(license_number) DO UPDATE SET
+                        name = excluded.name,
+                        address = excluded.address,
+                        zip_code = excluded.zip_code
+                """, (license_number, name, address, zip_code))
+
+                seen_licenses.add(license_number)
+
+            conn.execute("""
+                INSERT INTO inspection
+                    (id, license_number, date, result, inspection_type)
+                VALUES (?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    license_number = excluded.license_number,
+                    date = excluded.date,
+                    result = excluded.result,
+                    inspection_type = excluded.inspection_type
+            """, (
+                inspection_id,
+                license_number,
+                date,
+                result,
+                inspection_type
+            ))
+
+            conn.execute(
+                "DELETE FROM violation WHERE inspection_id = ?",
+                (inspection_id,)
+            )
+
+            violations_text = record.get("violations") or ""
+
             for violation in violations_text.split("|"):
                 violation = violation.strip()
+
                 if violation:
                     conn.execute("""
-                        INSERT INTO violation (inspection_id, description)
+                        INSERT INTO violation
+                            (inspection_id, description)
                         VALUES (?, ?)
                     """, (inspection_id, violation[:500]))
 
-    conn.commit()
-    conn.close()
-    print("Data loaded successfully.")
+            processed += 1
+
+        if processed == 0:
+            raise ValueError("No valid inspections to import")
+
+        conn.commit()
+
+        print(f"Inspections processed: {processed:,}")
+        print(f"Records skipped: {skipped:,}")
+        print("Data loaded successfully.")
+
+    except Exception:
+        conn.rollback()
+        raise
+
+    finally:
+        conn.close()
+
 
 if __name__ == "__main__":
+    database.create_database()
     load_data()

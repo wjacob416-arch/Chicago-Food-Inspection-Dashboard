@@ -10,7 +10,7 @@ CREATE TABLE IF NOT EXISTS establishment (
 
 -- One inspection can have many violations
 CREATE TABLE IF NOT EXISTS inspection (
-    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    id INTEGER PRIMARY KEY,
     license_number TEXT NOT NULL,
     date TEXT NOT NULL,
     result TEXT NOT NULL,
